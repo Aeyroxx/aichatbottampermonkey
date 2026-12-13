@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Mini Chat
 // @namespace    https://aistudio.google.com/
-// @version      1.4.0
+// @version      1.6.0
 // @description  Floating mini chatbot powered by your own Google AI Studio (Gemini) API key. Model picker, screen capture, math rendering. Enable it per site.
 // @require      https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/katex.min.js
 // @match        *://*/*
@@ -43,6 +43,10 @@
     set iconMode(v) { GM_setValue('iconMode', v); },
     get lastHidden() { return GM_getValue('lastHidden', 'hover'); },
     set lastHidden(v) { GM_setValue('lastHidden', v); },
+    get hitSize() { return GM_getValue('hitSize', 80); },          // px, hidden tap area
+    set hitSize(v) { GM_setValue('hitSize', v); },
+    get quiz() { return GM_getValue('quiz', false); },
+    set quiz(v) { GM_setValue('quiz', v); },
     get allSites() { return GM_getValue('allSites', false); },
     set allSites(v) { GM_setValue('allSites', v); },
     get sites() { return GM_getValue('sites', []); },
@@ -70,11 +74,15 @@
   // ---------- UI (Shadow DOM, built with DOM APIs so strict CSP / Trusted Types sites still work) ----------
   const CSS = `
     :host { all: initial; }
+    .fab, .panel { pointer-events: auto; }
     * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
     .fab { position: fixed; right: 20px; bottom: 20px; width: 52px; height: 52px; border-radius: 50%;
       background: #4f46e5; color: #fff; border: 0; cursor: pointer; font-size: 24px; z-index: 2147483647;
       box-shadow: 0 4px 14px rgba(0,0,0,.35); transition: opacity .2s; }
-    .fab.ghost { opacity: 0; box-shadow: none; }
+    .fab { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+    /* hidden mode: a square tap zone flush against the screen corner */
+    .fab.ghost { opacity: 0; box-shadow: none; right: 0; bottom: 0; width: var(--hit, 80px); height: var(--hit, 80px);
+      border-radius: 0; background: #4f46e5; }
     .fab.ghost.peek:hover { opacity: .35; }
     .fab.ghost:focus-visible { opacity: .6; outline: 2px solid #8b8bff; }
     .settings select { background: #2a2a33; color: #eee; border: 1px solid #444; border-radius: 6px; padding: 6px; font-size: 13px; }
@@ -145,6 +153,13 @@
 
   const host = document.createElement('div');
   host.id = 'gemini-mini-chat-host';
+  // Pin the host to the viewport and shield it from page CSS that could make it scroll or move.
+  host.style.cssText = [
+    'position:fixed', 'top:0', 'left:0', 'width:0', 'height:0', 'margin:0', 'padding:0', 'border:0',
+    'z-index:2147483647', 'transform:none', 'filter:none', 'perspective:none', 'contain:none',
+    'will-change:auto', 'backdrop-filter:none', 'display:block', 'visibility:visible', 'opacity:1',
+    'overflow:visible', 'pointer-events:none', 'zoom:1', 'animation:none', 'transition:none'
+  ].map(d => d + ' !important').join(';');
   const root = host.attachShadow({ mode: 'open' });
 
   try {
@@ -199,7 +214,9 @@
   const sPage = el('input', { type: 'checkbox' });
   const sQuick = el('input', { type: 'checkbox' });
   const sAll = el('input', { type: 'checkbox' });
+  const sQuiz = el('input', { type: 'checkbox' });
   const sIcon = el('select');
+  const sHit = el('input', { type: 'number', min: 48, max: 160, step: 4 });
   [['visible', 'Visible'], ['hover', 'Hidden — faintly shows when you hover'], ['invisible', 'Hidden — completely invisible']]
     .forEach(([v, t]) => sIcon.appendChild(el('option', { value: v, textContent: t })));
   const sSave = el('button', { className: 'save', textContent: 'Save' });
@@ -211,8 +228,10 @@
     el('label', null, ['System prompt', sSys]),
     el('label', { className: 'chk' }, [sPage, 'Send page text as context']),
     el('label', { className: 'chk' }, [sQuick, '📷 captures this tab directly (skip screen/window choice)']),
+    el('label', { className: 'chk' }, [sQuiz, 'Practice-quiz helper: green dot next to the suggested answer']),
     el('label', { className: 'chk' }, [sAll, 'Show on ALL sites']),
     el('label', null, ['✦ icon (hidden icons stay clickable in the same corner; right-click it to toggle)', sIcon]),
+    el('label', null, ['Hidden tap area size (px, square in the bottom-right corner)', sHit]),
     sSave,
   ]);
 
@@ -584,10 +603,195 @@
     }
   }
 
+
+  // ---------- practice-quiz helper: green dot next to the suggested answer ----------
+  const quizCache = new Map();          // key -> {answers:[...]} | 'pending'
+  let quizCooldownUntil = 0;
+  const DOT_ATTR = 'data-gmc-dot';
+
+  const tx = (n) => ((n && (n.innerText || n.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const OPTION_WRAP = 'label, li, [class*="answer"], [class*="option"], [class*="choice"]';
+
+  function optionText(inp) {
+    let t = inp.labels ? Array.from(inp.labels).map(tx).filter(Boolean).join(' ') : '';
+    if (!t) t = (inp.getAttribute('aria-label') || '').trim();
+    if (!t) { const c = inp.closest(OPTION_WRAP); if (c) t = tx(c); }
+    return t;
+  }
+  function optionTextEl(inp) {
+    const labels = inp.labels ? Array.from(inp.labels).filter(l => tx(l)) : [];
+    if (labels.length) return labels[labels.length - 1];
+    return inp.closest(OPTION_WRAP) || inp.parentElement;
+  }
+  function commonAncestor(nodes) {
+    let a = nodes[0];
+    while (a && !nodes.every(n => a.contains(n))) a = a.parentElement;
+    return a;
+  }
+  function questionText(groupRoot, opts) {
+    let c = groupRoot;
+    for (let i = 0; i < 6 && c && c !== document.body; i++, c = c.parentElement) {
+      const full = tx(c);
+      if (full.length > 6000) break;
+      let rest = full;
+      opts.forEach(o => { if (o) rest = rest.split(o).join(' '); });
+      rest = rest.replace(/\s+/g, ' ').trim();
+      if (rest.length >= 12) return rest.slice(0, 1500);
+    }
+    return '';
+  }
+
+  function findQuizItems() {
+    const groups = new Map();
+    document.querySelectorAll('input[type=radio], input[type=checkbox]').forEach(inp => {
+      if (!inp.name || host.contains(inp)) return;
+      const k = inp.type + '|' + inp.name + '|' + (inp.form ? Array.from(document.forms).indexOf(inp.form) : -1);
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(inp);
+    });
+    const items = [];
+    groups.forEach(inputs => {
+      if (inputs.length < 2 || inputs.length > 12) return;
+      const root = commonAncestor(inputs);
+      if (!root || !root.getClientRects().length) return;          // not visible
+      const opts = inputs.map(optionText);
+      if (opts.some(o => !o)) return;
+      const q = questionText(root, opts);
+      if (q.length < 12) return;
+      items.push({ inputs, opts, q, multi: inputs[0].type === 'checkbox', key: q + '||' + opts.join('|') });
+    });
+    return items;
+  }
+
+  function lastTextNode(el) {
+    const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
+      acceptNode: n => (n.nodeValue.trim() && !n.parentElement.closest('script,style')) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT,
+    });
+    let last = null, n;
+    while ((n = w.nextNode())) last = n;
+    return last;
+  }
+
+  function makeDot() {
+    const d = document.createElement('span');
+    d.setAttribute(DOT_ATTR, '1');
+    d.setAttribute('role', 'img');
+    d.setAttribute('aria-label', 'Suggested answer');
+    d.title = 'Suggested answer';
+    d.style.cssText = [
+      'display:inline-block', 'width:9px', 'height:9px', 'min-width:9px', 'border-radius:50%', 'background:#22c55e',
+      'box-shadow:0 0 0 2px rgba(34,197,94,.28)', 'margin:0 0 0 8px', 'padding:0', 'border:0',
+      'vertical-align:middle', 'position:static', 'cursor:default', 'float:none', 'opacity:1',
+    ].map(x => x + ' !important').join(';');
+    return d;
+  }
+
+  function markItem(item, res) {
+    (res.answers || []).forEach(a => {
+      const inp = item.inputs[a];
+      if (!inp) return;
+      const el = optionTextEl(inp);
+      if (!el || el.querySelector('[' + DOT_ATTR + ']')) return;
+      const t = lastTextNode(el);
+      const dot = makeDot();
+      if (t) t.parentNode.insertBefore(dot, t.nextSibling); else el.appendChild(dot);
+    });
+  }
+
+  function clearDots() {
+    document.querySelectorAll('[' + DOT_ATTR + ']').forEach(d => d.remove());
+  }
+
+  async function askQuiz(items) {
+    const payload = items.map((it, i) => ({
+      id: i, question: it.q, multipleAnswers: it.multi,
+      options: it.opts.map((o, j) => ({ index: j, text: o })),
+    }));
+    const j = await gmRequest({
+      method: 'POST',
+      url: API + 'models/' + encodeURIComponent(cfg.model) + ':generateContent',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.key },
+      data: JSON.stringify({
+        systemInstruction: { parts: [{ text:
+          'You help a student review a PRACTICE quiz. For each question, choose the correct option index(es) ' +
+          '(0-based; several only when multipleAnswers is true). Reply with the indexes only, no explanations.' } ] },
+        contents: [{ role: 'user', parts: [{ text: JSON.stringify(payload) }] }],
+        generationConfig: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: 'OBJECT',
+            properties: { results: { type: 'ARRAY', items: { type: 'OBJECT', properties: {
+              id: { type: 'INTEGER' },
+              answers: { type: 'ARRAY', items: { type: 'INTEGER' } },
+            }, required: ['id', 'answers'] } } },
+            required: ['results'],
+          },
+        },
+      }),
+    });
+    const c = j.candidates && j.candidates[0];
+    const raw = c && c.content && c.content.parts ? c.content.parts.filter(p => !p.thought).map(p => p.text || '').join('') : '';
+    const parsed = JSON.parse(raw.replace(/^```(?:json)?\s*|\s*```$/g, ''));
+    return parsed.results || [];
+  }
+
+  let quizRunning = false;
+  async function scanQuiz() {
+    if (!cfg.quiz || !cfg.key || quizRunning || Date.now() < quizCooldownUntil) return;
+    const items = findQuizItems();
+    const todo = [];
+    items.forEach(it => {
+      const r = quizCache.get(it.key);
+      if (r && r !== 'pending') markItem(it, r);
+      else if (!r) todo.push(it);
+    });
+    if (!todo.length) return;
+    const batch = todo.slice(0, 20);
+    batch.forEach(it => quizCache.set(it.key, 'pending'));
+    quizRunning = true;
+    try {
+      const results = await askQuiz(batch);
+      results.forEach(r => {
+        const it = batch[r.id];
+        if (!it) return;
+        const res = { answers: (r.answers || []).filter(a => a >= 0 && a < it.inputs.length) };
+        quizCache.set(it.key, res);
+        markItem(it, res);
+      });
+      batch.forEach(it => { if (quizCache.get(it.key) === 'pending') quizCache.delete(it.key); });
+    } catch (e) {
+      batch.forEach(it => quizCache.delete(it.key));
+      quizCooldownUntil = Date.now() + 30000;
+      addMsg('err', 'Quiz helper: ' + e.message);
+    } finally {
+      quizRunning = false;
+    }
+    if (todo.length > batch.length) setTimeout(scanQuiz, 200);
+  }
+
+  let quizTimer = null;
+  const quizObserver = new MutationObserver((muts) => {
+    const onlyOurs = muts.every(m => Array.from(m.addedNodes).concat(Array.from(m.removedNodes))
+      .every(n => n.nodeType === 1 && (n.hasAttribute(DOT_ATTR) || n === host)));
+    if (onlyOurs) return;
+    clearTimeout(quizTimer);
+    quizTimer = setTimeout(scanQuiz, 700);
+  });
+  function setQuiz(on) {
+    cfg.quiz = on;
+    if (on) {
+      quizObserver.observe(document.body, { childList: true, subtree: true });
+      scanQuiz();
+    } else {
+      quizObserver.disconnect();
+      clearDots();
+    }
+  }
+
   // ---------- events ----------
   function openSettings() {
     sKey.value = cfg.key; sModel.value = ''; sSys.value = cfg.system;
-    sPage.checked = cfg.usePage; sQuick.checked = cfg.quickTab; sAll.checked = cfg.allSites; sIcon.value = cfg.iconMode;
+    sPage.checked = cfg.usePage; sQuick.checked = cfg.quickTab; sAll.checked = cfg.allSites; sIcon.value = cfg.iconMode; sQuiz.checked = cfg.quiz; sHit.value = cfg.hitSize;
     settings.classList.add('open');
     msgs.style.display = 'none'; composer.style.display = 'none'; toolbar.style.display = 'none';
   }
@@ -608,6 +812,7 @@
     const mode = cfg.iconMode;
     fab.classList.toggle('ghost', mode !== 'visible');
     fab.classList.toggle('peek', mode === 'hover');
+    fab.style.setProperty('--hit', cfg.hitSize + 'px');
   }
   function setIconMode(mode) {
     if (mode !== 'visible') cfg.lastHidden = mode;
@@ -620,6 +825,7 @@
   fab.addEventListener('click', () => toggle());
   fab.addEventListener('contextmenu', (e) => { e.preventDefault(); toggleIconHidden(); });
   GM_registerMenuCommand('Hide / show the ✦ icon', toggleIconHidden);
+  GM_registerMenuCommand('Practice-quiz helper on / off', () => setQuiz(!cfg.quiz));
   btnClose.addEventListener('click', () => toggle(false));
   btnSet.addEventListener('click', () => settings.classList.contains('open') ? closeSettings() : openSettings());
   btnClear.addEventListener('click', () => { history.length = 0; msgs.textContent = ''; pending = []; drawAttachBar(); });
@@ -668,7 +874,10 @@
     cfg.system = sSys.value;
     cfg.usePage = sPage.checked;
     cfg.quickTab = sQuick.checked;
+    const hs = parseInt(sHit.value, 10);
+    if (hs >= 48 && hs <= 160) cfg.hitSize = hs;
     setIconMode(sIcon.value);
+    if (sQuiz.checked !== cfg.quiz) setQuiz(sQuiz.checked);
     const allChanged = cfg.allSites !== sAll.checked;
     cfg.allSites = sAll.checked;
     closeSettings();
@@ -683,4 +892,5 @@
 
   applyIcon();
   fillModelSelect();
+  if (cfg.quiz) setQuiz(true);
 })();
