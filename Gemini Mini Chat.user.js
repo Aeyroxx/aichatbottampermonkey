@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Mini Chat
 // @namespace    https://aistudio.google.com/
-// @version      1.6.0
+// @version      1.7.0
 // @description  Floating mini chatbot powered by your own Google AI Studio (Gemini) API key. Model picker, screen capture, math rendering. Enable it per site.
 // @require      https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/katex.min.js
 // @match        *://*/*
@@ -228,7 +228,7 @@
     el('label', null, ['System prompt', sSys]),
     el('label', { className: 'chk' }, [sPage, 'Send page text as context']),
     el('label', { className: 'chk' }, [sQuick, '📷 captures this tab directly (skip screen/window choice)']),
-    el('label', { className: 'chk' }, [sQuiz, 'Practice-quiz helper: green dot next to the suggested answer']),
+    el('label', { className: 'chk' }, [sQuiz, 'Practice-quiz helper: green dot blinks by the suggested answer for 3 s, once per question']),
     el('label', { className: 'chk' }, [sAll, 'Show on ALL sites']),
     el('label', null, ['✦ icon (hidden icons stay clickable in the same corner; right-click it to toggle)', sIcon]),
     el('label', null, ['Hidden tap area size (px, square in the bottom-right corner)', sHit]),
@@ -658,7 +658,8 @@
       if (opts.some(o => !o)) return;
       const q = questionText(root, opts);
       if (q.length < 12) return;
-      items.push({ inputs, opts, q, multi: inputs[0].type === 'checkbox', key: q + '||' + opts.join('|') });
+      const key = q + '||' + opts.join('|');
+      items.push({ inputs, opts, q, multi: inputs[0].type === 'checkbox', key, hash: qHash(key) });
     });
     return items;
   }
@@ -687,6 +688,7 @@
   }
 
   function markItem(item, res) {
+    const dots = [];
     (res.answers || []).forEach(a => {
       const inp = item.inputs[a];
       if (!inp) return;
@@ -695,7 +697,57 @@
       const t = lastTextNode(el);
       const dot = makeDot();
       if (t) t.parentNode.insertBefore(dot, t.nextSibling); else el.appendChild(dot);
+      dots.push(dot);
     });
+    flashOnce(item, dots);
+  }
+
+
+  // Each question's dot is shown once (blinking slowly for 3 s, after it is actually on screen), then never again.
+  const SEEN_KEY = 'quizSeen', SEEN_MAX = 5000, SHOW_MS = 3000;
+  const reduceMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
+  function qHash(str) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+    return (h >>> 0).toString(36) + '_' + str.length.toString(36);
+  }
+  const seenSet = () => new Set(GM_getValue(SEEN_KEY, []));
+  function markSeen(h) {
+    let list = GM_getValue(SEEN_KEY, []);
+    if (list.includes(h)) return;
+    list.push(h);
+    if (list.length > SEEN_MAX) list = list.slice(-SEEN_MAX);
+    GM_setValue(SEEN_KEY, list);
+  }
+  function resetSeen() {
+    GM_setValue(SEEN_KEY, []);
+    addMsg('info', 'Quiz helper: seen questions reset — dots will show once more.');
+    scanQuiz();
+  }
+
+  function flashOnce(item, dots) {
+    if (!dots.length) return;
+    let started = false;
+    const io = new IntersectionObserver((es) => { if (es.some(e => e.isIntersecting)) start(); }, { threshold: 0.5 });
+    function start() {
+      if (started) return;
+      if (document.hidden) { document.addEventListener('visibilitychange', start, { once: true }); return; }
+      started = true;
+      io.disconnect();
+      markSeen(item.hash);
+      const blinks = reduceMotion ? [] : dots.map(d => d.animate(
+        [{ opacity: 1 }, { opacity: 0.15 }, { opacity: 1 }],
+        { duration: 1500, iterations: Infinity, easing: 'ease-in-out' }));
+      setTimeout(() => {
+        blinks.forEach(a => a.cancel());
+        dots.forEach(d => {
+          const f = d.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 300, fill: 'forwards' });
+          f.onfinish = () => d.remove();
+        });
+      }, SHOW_MS);
+    }
+    dots.forEach(d => io.observe(d));
   }
 
   function clearDots() {
@@ -738,7 +790,8 @@
   let quizRunning = false;
   async function scanQuiz() {
     if (!cfg.quiz || !cfg.key || quizRunning || Date.now() < quizCooldownUntil) return;
-    const items = findQuizItems();
+    const seen = seenSet();
+    const items = findQuizItems().filter(it => !seen.has(it.hash));
     const todo = [];
     items.forEach(it => {
       const r = quizCache.get(it.key);
@@ -826,6 +879,7 @@
   fab.addEventListener('contextmenu', (e) => { e.preventDefault(); toggleIconHidden(); });
   GM_registerMenuCommand('Hide / show the ✦ icon', toggleIconHidden);
   GM_registerMenuCommand('Practice-quiz helper on / off', () => setQuiz(!cfg.quiz));
+  GM_registerMenuCommand('Practice-quiz helper: reset seen questions', resetSeen);
   btnClose.addEventListener('click', () => toggle(false));
   btnSet.addEventListener('click', () => settings.classList.contains('open') ? closeSettings() : openSettings());
   btnClear.addEventListener('click', () => { history.length = 0; msgs.textContent = ''; pending = []; drawAttachBar(); });
