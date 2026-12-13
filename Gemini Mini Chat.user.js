@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Mini Chat
 // @namespace    https://aistudio.google.com/
-// @version      1.3.0
+// @version      1.4.0
 // @description  Floating mini chatbot powered by your own Google AI Studio (Gemini) API key. Model picker, screen capture, math rendering. Enable it per site.
 // @require      https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/katex.min.js
 // @match        *://*/*
@@ -39,6 +39,10 @@
     set usePage(v) { GM_setValue('usePage', v); },
     get quickTab() { return GM_getValue('quickTab', false); },
     set quickTab(v) { GM_setValue('quickTab', v); },
+    get iconMode() { return GM_getValue('iconMode', 'visible'); },   // visible | hover | invisible
+    set iconMode(v) { GM_setValue('iconMode', v); },
+    get lastHidden() { return GM_getValue('lastHidden', 'hover'); },
+    set lastHidden(v) { GM_setValue('lastHidden', v); },
     get allSites() { return GM_getValue('allSites', false); },
     set allSites(v) { GM_setValue('allSites', v); },
     get sites() { return GM_getValue('sites', []); },
@@ -69,7 +73,11 @@
     * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
     .fab { position: fixed; right: 20px; bottom: 20px; width: 52px; height: 52px; border-radius: 50%;
       background: #4f46e5; color: #fff; border: 0; cursor: pointer; font-size: 24px; z-index: 2147483647;
-      box-shadow: 0 4px 14px rgba(0,0,0,.35); }
+      box-shadow: 0 4px 14px rgba(0,0,0,.35); transition: opacity .2s; }
+    .fab.ghost { opacity: 0; box-shadow: none; }
+    .fab.ghost.peek:hover { opacity: .35; }
+    .fab.ghost:focus-visible { opacity: .6; outline: 2px solid #8b8bff; }
+    .settings select { background: #2a2a33; color: #eee; border: 1px solid #444; border-radius: 6px; padding: 6px; font-size: 13px; }
     .panel { position: fixed; right: 20px; bottom: 84px; width: 400px; height: 580px; max-width: calc(100vw - 24px);
       max-height: calc(100vh - 110px); background: #1e1e24; color: #eee; border-radius: 14px; display: none;
       flex-direction: column; overflow: hidden; z-index: 2147483647; box-shadow: 0 8px 30px rgba(0,0,0,.5);
@@ -157,7 +165,7 @@
   }
   const iconBtn = (txt, title) => el('button', { className: 'icon', textContent: txt, title });
 
-  const fab = el('button', { className: 'fab', title: 'Gemini Mini Chat (Alt+Shift+G)', textContent: '✦' });
+  const fab = el('button', { className: 'fab', title: 'Gemini Mini Chat (Alt+Shift+G) — right-click to hide/show icon', textContent: '✦' });
 
   // header
   const btnClear = iconBtn('🗑', 'Clear chat');
@@ -191,6 +199,9 @@
   const sPage = el('input', { type: 'checkbox' });
   const sQuick = el('input', { type: 'checkbox' });
   const sAll = el('input', { type: 'checkbox' });
+  const sIcon = el('select');
+  [['visible', 'Visible'], ['hover', 'Hidden — faintly shows when you hover'], ['invisible', 'Hidden — completely invisible']]
+    .forEach(([v, t]) => sIcon.appendChild(el('option', { value: v, textContent: t })));
   const sSave = el('button', { className: 'save', textContent: 'Save' });
   const keyLink = el('a', { href: 'https://aistudio.google.com/apikey', target: '_blank', rel: 'noopener', textContent: 'aistudio.google.com/apikey' });
   const settings = el('div', { className: 'settings' }, [
@@ -201,6 +212,7 @@
     el('label', { className: 'chk' }, [sPage, 'Send page text as context']),
     el('label', { className: 'chk' }, [sQuick, '📷 captures this tab directly (skip screen/window choice)']),
     el('label', { className: 'chk' }, [sAll, 'Show on ALL sites']),
+    el('label', null, ['✦ icon (hidden icons stay clickable in the same corner; right-click it to toggle)', sIcon]),
     sSave,
   ]);
 
@@ -575,7 +587,7 @@
   // ---------- events ----------
   function openSettings() {
     sKey.value = cfg.key; sModel.value = ''; sSys.value = cfg.system;
-    sPage.checked = cfg.usePage; sQuick.checked = cfg.quickTab; sAll.checked = cfg.allSites;
+    sPage.checked = cfg.usePage; sQuick.checked = cfg.quickTab; sAll.checked = cfg.allSites; sIcon.value = cfg.iconMode;
     settings.classList.add('open');
     msgs.style.display = 'none'; composer.style.display = 'none'; toolbar.style.display = 'none';
   }
@@ -592,7 +604,22 @@
     }
   }
 
+  function applyIcon() {
+    const mode = cfg.iconMode;
+    fab.classList.toggle('ghost', mode !== 'visible');
+    fab.classList.toggle('peek', mode === 'hover');
+  }
+  function setIconMode(mode) {
+    if (mode !== 'visible') cfg.lastHidden = mode;
+    cfg.iconMode = mode;
+    applyIcon();
+  }
+  function toggleIconHidden() {
+    setIconMode(cfg.iconMode === 'visible' ? cfg.lastHidden : 'visible');
+  }
   fab.addEventListener('click', () => toggle());
+  fab.addEventListener('contextmenu', (e) => { e.preventDefault(); toggleIconHidden(); });
+  GM_registerMenuCommand('Hide / show the ✦ icon', toggleIconHidden);
   btnClose.addEventListener('click', () => toggle(false));
   btnSet.addEventListener('click', () => settings.classList.contains('open') ? closeSettings() : openSettings());
   btnClear.addEventListener('click', () => { history.length = 0; msgs.textContent = ''; pending = []; drawAttachBar(); });
@@ -641,6 +668,7 @@
     cfg.system = sSys.value;
     cfg.usePage = sPage.checked;
     cfg.quickTab = sQuick.checked;
+    setIconMode(sIcon.value);
     const allChanged = cfg.allSites !== sAll.checked;
     cfg.allSites = sAll.checked;
     closeSettings();
@@ -653,5 +681,6 @@
     if (e.altKey && e.shiftKey && e.code === 'KeyG') { e.preventDefault(); toggle(); }
   });
 
+  applyIcon();
   fillModelSelect();
 })();
